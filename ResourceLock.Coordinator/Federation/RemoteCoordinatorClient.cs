@@ -50,6 +50,8 @@ public sealed class RemoteCoordinatorClient : IRemoteCoordinatorClient, IDisposa
     private readonly HttpClient _httpClient;
     private readonly bool _disposeClient;
     private readonly int _defaultPort;
+    private const int RequestSlackSeconds = 30;
+    private static readonly string OriginName = Environment.MachineName.ToLowerInvariant();
 
     public RemoteCoordinatorClient(HttpClient? httpClient = null, int defaultPort = 51234)
     {
@@ -61,7 +63,9 @@ public sealed class RemoteCoordinatorClient : IRemoteCoordinatorClient, IDisposa
         }
         else
         {
-            _httpClient = new HttpClient();
+            // Per-request timeouts are applied below: acquire may legitimately block for wait_seconds,
+            // which can exceed HttpClient's default 100 s.
+            _httpClient = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
             _disposeClient = true;
         }
     }
@@ -72,15 +76,19 @@ public sealed class RemoteCoordinatorClient : IRemoteCoordinatorClient, IDisposa
         ArgumentNullException.ThrowIfNull(request);
 
         var parsed = RemoteResourceParser.Parse(request.Resource);
-        var remoteRequest = request with { Resource = parsed.Resource };
+        // Mark the request as federated: OwnerPid is a PID on THIS machine, meaningless on the remote host
+        // (the remote engine must not liveness-check it, or it evicts the lock immediately).
+        var remoteRequest = request with { Resource = parsed.Resource, OriginHost = request.OriginHost ?? OriginName };
 
         try
         {
             var uri = BuildUri(remoteHost, "/api/locks/acquire");
-            using var response = await _httpClient.PostAsJsonAsync(uri, remoteRequest, IpcFrameCodec.DefaultJsonOptions, ct).ConfigureAwait(false);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Max(0, request.WaitSeconds) + RequestSlackSeconds));
+            using var response = await _httpClient.PostAsJsonAsync(uri, remoteRequest, IpcFrameCodec.DefaultJsonOptions, timeoutCts.Token).ConfigureAwait(false);
 
-            var contentStream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-            var result = await JsonSerializer.DeserializeAsync<LockResult>(contentStream, IpcFrameCodec.DefaultJsonOptions, ct).ConfigureAwait(false);
+            var contentStream = await response.Content.ReadAsStreamAsync(timeoutCts.Token).ConfigureAwait(false);
+            var result = await JsonSerializer.DeserializeAsync<LockResult>(contentStream, IpcFrameCodec.DefaultJsonOptions, timeoutCts.Token).ConfigureAwait(false);
 
             if (result != null)
             {
@@ -122,7 +130,9 @@ public sealed class RemoteCoordinatorClient : IRemoteCoordinatorClient, IDisposa
         try
         {
             var uri = BuildUri(remoteHost, "/api/locks/release");
-            using var response = await _httpClient.PostAsJsonAsync(uri, payload, IpcFrameCodec.DefaultJsonOptions, ct).ConfigureAwait(false);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(RequestSlackSeconds));
+            using var response = await _httpClient.PostAsJsonAsync(uri, payload, IpcFrameCodec.DefaultJsonOptions, timeoutCts.Token).ConfigureAwait(false);
 
             var contentStream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
             var result = await JsonSerializer.DeserializeAsync<LockResult>(contentStream, IpcFrameCodec.DefaultJsonOptions, ct).ConfigureAwait(false);
@@ -160,28 +170,25 @@ public sealed class RemoteCoordinatorClient : IRemoteCoordinatorClient, IDisposa
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(remoteHost);
 
+        // Fails loudly: an unreachable host must not look like "no locks held".
+        var uri = BuildUri(remoteHost, "/api/locks");
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(RequestSlackSeconds));
         try
         {
-            var uri = BuildUri(remoteHost, "/api/locks");
-            using var response = await _httpClient.GetAsync(uri, ct).ConfigureAwait(false);
-
-            if (!response.IsSuccessStatusCode)
-            {
-                return Array.Empty<LockRecord>();
-            }
-
-            var contentStream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-            var records = await JsonSerializer.DeserializeAsync<List<LockRecord>>(contentStream, IpcFrameCodec.DefaultJsonOptions, ct).ConfigureAwait(false);
-
+            using var response = await _httpClient.GetAsync(uri, timeoutCts.Token).ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+            var contentStream = await response.Content.ReadAsStreamAsync(timeoutCts.Token).ConfigureAwait(false);
+            var records = await JsonSerializer.DeserializeAsync<List<LockRecord>>(contentStream, IpcFrameCodec.DefaultJsonOptions, timeoutCts.Token).ConfigureAwait(false);
             return records ?? (IReadOnlyList<LockRecord>)Array.Empty<LockRecord>();
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             throw;
         }
-        catch (Exception)
+        catch (Exception ex)
         {
-            return Array.Empty<LockRecord>();
+            throw new InvalidOperationException($"Failed to list locks on remote coordinator at {remoteHost}: {ex.Message}", ex);
         }
     }
 

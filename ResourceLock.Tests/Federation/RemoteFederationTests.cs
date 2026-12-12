@@ -199,7 +199,7 @@ public class RemoteFederationTests
     }
 
     [Fact]
-    public async Task ForwardListAsync_UnreachableHost_ReturnsEmptyListGracefully()
+    public async Task ForwardListAsync_UnreachableHost_ThrowsLoudly()
     {
         var handler = new DelegatingTestHandler((req, ct) =>
         {
@@ -209,9 +209,7 @@ public class RemoteFederationTests
         using var httpClient = new HttpClient(handler);
         using var client = new RemoteCoordinatorClient(httpClient, defaultPort: 51234);
 
-        var records = await client.ForwardListAsync("strix");
-
-        Assert.Empty(records);
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await client.ForwardListAsync("strix"));
     }
 
     private sealed class MockRemoteCoordinatorClient : IRemoteCoordinatorClient

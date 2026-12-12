@@ -26,10 +26,15 @@ public sealed class InMemoryLockEngine : ILockEngine, IDisposable
     private readonly Dictionary<string, LinkedList<Waiter>> _waiters = new();
     private readonly TimeProvider _timeProvider;
     private readonly Func<int, bool> _isPidDead;
+    private readonly int _remoteDefaultLeaseSeconds;
     private bool _isDisposed;
 
-    public InMemoryLockEngine(TimeProvider? timeProvider = null, Func<int, bool>? isPidDead = null)
+    /// <summary>Default lease (seconds) applied to federated locks that carry no timeout, so a dead origin host cannot orphan them forever.</summary>
+    public const int DefaultRemoteLeaseSeconds = 4 * 60 * 60;
+
+    public InMemoryLockEngine(TimeProvider? timeProvider = null, Func<int, bool>? isPidDead = null, int remoteDefaultLeaseSeconds = DefaultRemoteLeaseSeconds)
     {
+        _remoteDefaultLeaseSeconds = remoteDefaultLeaseSeconds;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _isPidDead = isPidDead ?? DefaultIsPidDead;
     }
@@ -38,6 +43,13 @@ public sealed class InMemoryLockEngine : ILockEngine, IDisposable
     {
         ArgumentNullException.ThrowIfNull(request);
         var resource = NormalizeResource(request.Resource);
+
+        // A federated request's OwnerPid belongs to ANOTHER machine's PID namespace: it must never be
+        // liveness-checked here. Bound its lifetime with a lease instead.
+        if (request.OriginHost != null && request.TimeoutSeconds is not > 0 && _remoteDefaultLeaseSeconds > 0)
+        {
+            request = request with { TimeoutSeconds = _remoteDefaultLeaseSeconds };
+        }
 
         if (cancellationToken.IsCancellationRequested)
         {
@@ -51,7 +63,7 @@ public sealed class InMemoryLockEngine : ILockEngine, IDisposable
             // Check if active lock is expired or held by a dead process
             ActiveLock? activeLock;
             while (_locks.TryGetValue(resource, out activeLock) &&
-                   (IsExpired(activeLock.Record) || _isPidDead(activeLock.Record.OwnerPid)))
+                   (IsExpired(activeLock.Record) || IsOwnerDead(activeLock.Record.OriginHost, activeLock.Record.OwnerPid)))
             {
                 EvictActiveLockInternal(resource, activeLock);
                 PromoteNextWaiterInternal(resource);
@@ -100,7 +112,8 @@ public sealed class InMemoryLockEngine : ILockEngine, IDisposable
                     request.OwnerPid,
                     now,
                     expiresAt,
-                    request.Reason);
+                    request.Reason,
+                    request.OriginHost);
 
                 activeLock.Record = updatedRecord;
                 ScheduleExpiration(resource, activeLock, request.TimeoutSeconds);
@@ -359,7 +372,7 @@ public sealed class InMemoryLockEngine : ILockEngine, IDisposable
 
             foreach (var (res, al) in _locks)
             {
-                if (al.Record.OwnerPid == pid)
+                if (al.Record.OriginHost == null && al.Record.OwnerPid == pid)
                 {
                     toEvict.Add(res);
                 }
@@ -383,7 +396,7 @@ public sealed class InMemoryLockEngine : ILockEngine, IDisposable
                 while (current != null)
                 {
                     var next = current.Next;
-                    if (current.Value.Request.OwnerPid == pid)
+                    if (current.Value.Request.OriginHost == null && current.Value.Request.OwnerPid == pid)
                     {
                         var waiter = current.Value;
                         if (!waiter.IsCompleted)
@@ -470,7 +483,8 @@ public sealed class InMemoryLockEngine : ILockEngine, IDisposable
             request.OwnerPid,
             now,
             expiresAt,
-            request.Reason);
+            request.Reason,
+            request.OriginHost);
 
         var activeLock = new ActiveLock
         {
@@ -508,7 +522,7 @@ public sealed class InMemoryLockEngine : ILockEngine, IDisposable
             }
 
             // Skip waiters whose process died while queued
-            if (_isPidDead(waiter.Request.OwnerPid))
+            if (IsOwnerDead(waiter.Request.OriginHost, waiter.Request.OwnerPid))
             {
                 waiter.IsCompleted = true;
                 waiter.CancellationReg.Unregister();
@@ -570,6 +584,9 @@ public sealed class InMemoryLockEngine : ILockEngine, IDisposable
         activeLock.ExpirationCts?.Dispose();
         activeLock.ExpirationCts = null;
     }
+
+    private bool IsOwnerDead(string? originHost, int pid)
+        => originHost == null && _isPidDead(pid);
 
     private bool IsExpired(LockRecord record)
     {

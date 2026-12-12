@@ -379,7 +379,14 @@ public sealed class McpServerHost
                 inputSchema = new
                 {
                     type = "object",
-                    properties = new Dictionary<string, object>()
+                    properties = new Dictionary<string, object>
+                    {
+                        ["host"] = new
+                        {
+                            type = "string",
+                            description = "Optional remote host (e.g. 'framework') whose coordinator's locks should be listed instead of the local ones."
+                        }
+                    }
                 }
             },
             new
@@ -521,7 +528,15 @@ public sealed class McpServerHost
 
                 case "list_locks":
                 {
-                    var locks = await _tools.ListLocksAsync(cancellationToken).ConfigureAwait(false);
+                    string? listHost = null;
+                    if (arguments.ValueKind == JsonValueKind.Object &&
+                        (arguments.TryGetProperty("host", out var hostProp) || arguments.TryGetProperty("Host", out hostProp)) &&
+                        hostProp.ValueKind == JsonValueKind.String)
+                    {
+                        listHost = hostProp.GetString();
+                    }
+
+                    var locks = await _tools.ListLocksAsync(listHost, cancellationToken).ConfigureAwait(false);
                     var payload = locks.Select(l => new
                     {
                         resource = l.Resource,
@@ -529,7 +544,8 @@ public sealed class McpServerHost
                         owner_pid = l.OwnerPid,
                         acquired_at = l.AcquiredAt,
                         expires_at = l.ExpiresAt,
-                        reason = l.Reason
+                        reason = l.Reason,
+                        origin_host = l.OriginHost
                     });
 
                     return CreateToolSuccessResponse(id, payload);

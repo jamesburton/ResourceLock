@@ -6,4 +6,5 @@ public sealed record LockRecord(
     int OwnerPid,
     DateTimeOffset AcquiredAt,
     DateTimeOffset? ExpiresAt,
-    string? Reason);
+    string? Reason,
+    string? OriginHost = null);

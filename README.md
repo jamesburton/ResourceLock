@@ -88,6 +88,16 @@ dotnet tool update -g ResourceLock
 
 ---
 
+## Federation notes (`Host:RESOURCE`)
+
+- Each host runs its own coordinator on `http://<host>:51234`; `framework:GPU` is forwarded there. Names are case-insensitive (`GPU` == `gpu`).
+- The caller's PID is never liveness-checked on the remote host (it lives in another machine's PID namespace). Forwarded requests carry `originHost`; the remote coordinator bounds their lifetime with `timeout_seconds`, or a default 4 h lease if none was given, and the origin coordinator releases them when the owning MCP connection drops.
+- If the remote coordinator is unreachable, `acquire_lock` fails (`Failed to contact remote coordinator ...`); it never falls back to a local lock. Remote waits are not limited by HttpClient's 100 s default (`wait_seconds` + 30 s).
+- `list_locks` accepts `host` (e.g. `framework`) to show that coordinator's locks; the default view is local only.
+- Coordinators are not services. Register one at logon/boot with `scripts/install-coordinator-task.ps1` (`-AtStartup` for boot). Upgrade ALL hosts together: an old coordinator forwarding to a new one omits `originHost`, and an old remote still PID-checks.
+
+---
+
 ## Quickstart & MCP Configurations
 
 `ResourceLock` runs as an MCP server communicating over standard I/O (`stdio`). Configure your agent environments using the globally installed `ResourceLock` (recommended) or `dnx`:

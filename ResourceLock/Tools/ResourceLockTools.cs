@@ -110,9 +110,27 @@ public class ResourceLockTools
     /// <summary>
     /// Lists all currently held locks across the system with owner session, PID, acquisition time, and reason.
     /// </summary>
-    [Description("Lists all currently held locks across the system with owner session, PID, acquisition time, and reason.")]
-    public async Task<IReadOnlyList<LockRecord>> ListLocksAsync(CancellationToken cancellationToken = default)
+    [Description("Lists currently held locks with owner session, PID, acquisition time, and reason. Pass host (e.g. 'framework') to list that remote coordinator's locks instead of the local ones.")]
+    public async Task<IReadOnlyList<LockRecord>> ListLocksAsync(string? host = null, CancellationToken cancellationToken = default)
     {
+        if (!string.IsNullOrWhiteSpace(host))
+        {
+            var h = host.Trim();
+            var colon = h.IndexOf(':');
+            if (colon >= 0 && h[..colon].Length > 0 && !h.Contains("//", StringComparison.Ordinal))
+            {
+                // Accept "framework:GPU"-style input: take the host part only.
+                h = h[..colon];
+            }
+
+            if (!h.Equals("localhost", StringComparison.OrdinalIgnoreCase) &&
+                !h.Equals(Environment.MachineName, StringComparison.OrdinalIgnoreCase))
+            {
+                using var client = new ResourceLock.Coordinator.Federation.RemoteCoordinatorClient();
+                return await client.ForwardListAsync(h, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
         return await _engine.ListLocksAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -185,8 +203,8 @@ public class ResourceLockTools
         => ReleaseLockAsync(resource, owner);
 
     [Description("Lists all currently held locks across the system with owner session, PID, acquisition time, and reason.")]
-    public Task<IReadOnlyList<LockRecord>> list_locks()
-        => ListLocksAsync();
+    public Task<IReadOnlyList<LockRecord>> list_locks(string? host = null)
+        => ListLocksAsync(host);
 
     [Description("Returns coordinator health: pid, start time, connected clients, held lock count and version. Does not take a lock.")]
     public Task<CoordinatorStatus?> coordinator_status()

@@ -94,6 +94,8 @@ dotnet tool update -g ResourceLock
 - The caller's PID is never liveness-checked on the remote host (it lives in another machine's PID namespace). Forwarded requests carry `originHost`; the remote coordinator bounds their lifetime with `timeout_seconds`, or a default 4 h lease if none was given, and the origin coordinator releases them when the owning MCP connection drops.
 - If the remote coordinator is unreachable, `acquire_lock` fails (`Failed to contact remote coordinator ...`); it never falls back to a local lock. Remote waits are not limited by HttpClient's 100 s default (`wait_seconds` + 30 s).
 - `list_locks` accepts `host` (e.g. `framework`) to show that coordinator's locks; the default view is local only.
+- Windows Firewall: the first time a new `ResourceLock.exe` path listens on 51234, Windows may auto-create an inbound **Block** rule for it (e.g. when the prompt is dismissed on a session you cannot see), and remote hosts then time out. Fix from an elevated shell: delete that Block rule and add an Allow for the exe. Without admin, run the coordinator through `dotnet.exe` (usually already allowed): `install-coordinator-task.ps1 -DllPath <...>\ResourceLock.dll`.
+- Start the coordinator from the logon task (`Start-ScheduledTask 'ResourceLock Coordinator'`), not from an ssh session: a process started in an ssh session is killed when the session ends. `install-coordinator-task.ps1` also takes `-ExePath <exe>` to point the task at a side-by-side install.
 - Coordinators are not services. Register one at logon/boot with `scripts/install-coordinator-task.ps1` (`-AtStartup` for boot). Upgrade ALL hosts together: an old coordinator forwarding to a new one omits `originHost`, and an old remote still PID-checks.
 
 ---

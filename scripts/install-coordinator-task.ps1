@@ -11,7 +11,9 @@
 param(
     [switch]$AtStartup,
     [switch]$Remove,
-    [string]$TaskName = 'ResourceLock Coordinator'
+    [string]$TaskName = 'ResourceLock Coordinator',
+    [string]$ExePath,
+    [string]$DllPath   # run via 'dotnet <dll>' (uses dotnet.exe's existing firewall allow rule)
 )
 $ErrorActionPreference = 'Stop'
 
@@ -21,16 +23,22 @@ if ($Remove) {
     return
 }
 
-$exe = (Get-Command ResourceLock -ErrorAction Stop).Source
-$action = New-ScheduledTaskAction -Execute $exe -Argument 'coordinator --daemon'
-$trigger = if ($AtStartup) { New-ScheduledTaskTrigger -AtStartup } else { New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME" }
+if ($DllPath -and -not $ExePath) { $ExePath = $env:ComSpec }
+$exe = if ($ExePath) { (Resolve-Path $ExePath).Path } else { (Get-Command ResourceLock -ErrorAction Stop).Source }
+if ($DllPath) {
+    $dll = (Resolve-Path $DllPath).Path
+    $action = New-ScheduledTaskAction -Execute (Get-Command dotnet).Source -Argument "`"$dll`" coordinator --daemon"
+} else {
+    $action = New-ScheduledTaskAction -Execute $exe -Argument 'coordinator --daemon'
+}
+$trigger = if ($AtStartup) { New-ScheduledTaskTrigger -AtStartup } else { New-ScheduledTaskTrigger -AtLogOn -User "$env:COMPUTERNAME\$env:USERNAME" }
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
     -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
 if ($AtStartup) {
     # Runs without a logged-on user; needs elevation.
     $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType S4U -RunLevel Limited
 } else {
-    $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+    $principal = New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\$env:USERNAME" -LogonType Interactive -RunLevel Limited
 }
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
 Write-Host "Registered '$TaskName' ($exe coordinator --daemon, $(if ($AtStartup) {'at startup'} else {'at logon'}))."
